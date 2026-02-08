@@ -1,0 +1,5 @@
+/dagit-server
+dagit_server.db
+dagit_server.db-shm
+dagit_server.db-wal
+dist/
