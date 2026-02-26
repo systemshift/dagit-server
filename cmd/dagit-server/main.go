@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -14,6 +15,8 @@ import (
 
 	"github.com/systemshift/dagit-server/internal/api"
 	"github.com/systemshift/dagit-server/internal/db"
+	"github.com/systemshift/dagit-server/internal/feed"
+	"github.com/systemshift/dagit-server/internal/identity"
 	"github.com/systemshift/dagit-server/internal/ipfs"
 )
 
@@ -24,12 +27,58 @@ func getEnv(key, defaultValue string) string {
 	return defaultValue
 }
 
+func getEnvInt(key string, defaultValue int) int {
+	s := os.Getenv(key)
+	if s == "" {
+		return defaultValue
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil {
+		return defaultValue
+	}
+	return v
+}
+
+func getEnvDuration(key string, defaultValue time.Duration) time.Duration {
+	s := os.Getenv(key)
+	if s == "" {
+		return defaultValue
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return defaultValue
+	}
+	return d
+}
+
 func main() {
 	port := getEnv("PORT", "5000")
-	dbPath := getEnv("DAGIT_DB", "dagit_server.db")
+	dbPath := getEnv("DAGIT_DB", "dagitserver.db")
 	ipfsAPI := getEnv("IPFS_API", "http://localhost:5001/api/v0")
+	identityPath := getEnv("DAGITSERVER_IDENTITY", "")
+	communityTag := getEnv("COMMUNITY_TAG", "paper-trail")
+	syncInterval := getEnvDuration("SYNC_INTERVAL", 5*time.Minute)
+	feedCap := getEnvInt("FEED_CAP", 500)
+	rateLimit := getEnvInt("RATE_LIMIT", 10)
 
 	ctx := context.Background()
+
+	// Load or generate server identity
+	id, err := identity.LoadIdentity(identityPath)
+	if err != nil {
+		log.Fatalf("Failed to load identity: %v", err)
+	}
+	log.Printf("Server DID: %s", id.DID)
+
+	// Derive and print IPNS name
+	ipnsName, err := identity.DIDToIPNSName(id.DID)
+	if err != nil {
+		log.Fatalf("Failed to derive IPNS name: %v", err)
+	}
+	log.Printf("IPNS name: %s", ipnsName)
+
+	// Create IPFS client
+	ipfsClient := ipfs.NewClient(ipfsAPI)
 
 	// Open database
 	database, err := db.Open(ctx, dbPath)
@@ -38,8 +87,28 @@ func main() {
 	}
 	defer database.Close()
 
-	// Create IPFS client
-	ipfsClient := ipfs.NewClient(ipfsAPI)
+	// Create feed manager
+	mgr := feed.NewManager(ipfsClient, database, id, feed.Config{
+		CommunityTag: communityTag,
+		FeedCap:      feedCap,
+		RateLimit:    rateLimit,
+	})
+
+	// Import key into Kubo (best-effort at startup)
+	if ipfsClient.IsAvailable() {
+		if err := mgr.EnsureKuboKey(); err != nil {
+			log.Printf("Warning: could not import key into Kubo: %v", err)
+		} else {
+			log.Println("Kubo key imported successfully")
+		}
+	} else {
+		log.Println("Warning: Kubo not available at startup")
+	}
+
+	// Start background syncer
+	syncer := feed.NewSyncer(mgr, ipfsClient, syncInterval)
+	syncer.Start()
+	log.Printf("Feed syncer started (interval=%s, tag=%s)", syncInterval, communityTag)
 
 	// Create API server
 	apiServer := &api.Server{
@@ -53,16 +122,7 @@ func main() {
 	r.Use(middleware.Recoverer)
 
 	r.Get("/health", apiServer.HealthCheck)
-
-	r.Route("/api", func(r chi.Router) {
-		r.Post("/submit", apiServer.Submit)
-		r.Get("/feed", apiServer.Feed)
-		r.Get("/pending", apiServer.Pending)
-		r.Get("/post/{cid}", apiServer.GetPost)
-		r.Get("/search", apiServer.Search)
-		r.Post("/moderators", apiServer.AddModerator)
-		r.Get("/moderators", apiServer.ListModerators)
-	})
+	r.Post("/register", apiServer.Register)
 
 	// Create HTTP server
 	srv := &http.Server{
@@ -86,7 +146,8 @@ func main() {
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 
-	log.Println("Shutting down server...")
+	log.Println("Shutting down...")
+	syncer.Stop()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
